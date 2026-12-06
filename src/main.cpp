@@ -1,9 +1,6 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-#include <ArduinoJson.h>
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
 #include <math.h>
@@ -47,29 +44,28 @@ bool wasTouching = false;
 int lastTouchX = 0, lastTouchY = 0;
 unsigned long lastTapTime = 0;
 
-// Telemetry & Stock state
+// Telemetry state
 uint16_t hue = 0;
 unsigned long lastUiTime = 0;
 int frameCount = 0;
 float currentFps = 0;
 
-// --- Shared stock state ---
-// Written by the stock task, read by drawRightPanel(). Guarded by a mutex
-// because floats/char buffers written from another core are not safe to share
+// --- Shared internet-status state ---
+// Written by the network task, read by drawRightPanel(). Guarded by a mutex
+// because char buffers written from another core are not safe to share
 // through plain globals.
-struct StockState {
-  float price;
-  float changePct;
-  bool hasData;
+struct NetState {
+  bool online;
+  int latencyMs;
+  char ip[16];
   char status[24];
 };
 
-SemaphoreHandle_t stockMutex = nullptr;
-StockState stockState = { 0.0f, 0.0f, false, "Connecting..." };
+SemaphoreHandle_t netMutex = nullptr;
+NetState netState = { false, 0, "", "Tap to check" };
 
-TaskHandle_t stockTaskHandle = nullptr;
-volatile int stockFailCount = 0;            // written only by the stock task
-volatile unsigned long lastFetchAttempt = 0; // written only by loop() / touch handler
+TaskHandle_t netTaskHandle = nullptr;
+volatile unsigned long lastCheckAttempt = 0; // written only by loop() / touch handler
 
 uint16_t hsvToRgb565(uint16_t h, uint8_t s, uint8_t v) {
   uint8_t region = h / 60;
@@ -89,116 +85,62 @@ uint16_t hsvToRgb565(uint16_t h, uint8_t s, uint8_t v) {
   return tft.color565(r, g, b);
 }
 
-// Mutex-guarded writer for the status text (used by both the stock task
-// and the touch handler).
-void setStockStatus(const char* msg) {
-  if (stockMutex && xSemaphoreTake(stockMutex, portMAX_DELAY) == pdTRUE) {
-    strncpy(stockState.status, msg, sizeof(stockState.status) - 1);
-    stockState.status[sizeof(stockState.status) - 1] = 0;
-    xSemaphoreGive(stockMutex);
+// Mutex-guarded writer for the connectivity result. Used by the network task,
+// the touch handler, and loop().
+void setNetResult(const char* msg, bool online, int latencyMs, const char* ip = "") {
+  if (netMutex && xSemaphoreTake(netMutex, portMAX_DELAY) == pdTRUE) {
+    netState.online = online;
+    netState.latencyMs = latencyMs;
+    strncpy(netState.ip, ip, sizeof(netState.ip) - 1);
+    netState.ip[sizeof(netState.ip) - 1] = 0;
+    strncpy(netState.status, msg, sizeof(netState.status) - 1);
+    netState.status[sizeof(netState.status) - 1] = 0;
+    xSemaphoreGive(netMutex);
   }
 }
 
-// Blocks until the stock task acknowledges the request. Never called from the
-// stock task itself; only from loop()/handleTouch().
-void requestStockFetch() {
-  lastFetchAttempt = millis();
-  if (stockTaskHandle) {
-    xTaskNotifyGive(stockTaskHandle);
+// Non-blocking request: the actual probe runs on the network task.
+void requestNetCheck() {
+  lastCheckAttempt = millis();
+  if (netTaskHandle) {
+    xTaskNotifyGive(netTaskHandle);
   }
 }
 
-// Failure backoff: 5s, 10s, 20s, 40s, then a 60s cap. Resets to 5s on success.
-unsigned long stockRetryInterval() {
-  static const unsigned long steps[] = { 5000UL, 10000UL, 20000UL, 40000UL, 60000UL };
-  int idx = (stockFailCount < 0) ? 0 : (stockFailCount > 4 ? 4 : stockFailCount);
-  return steps[idx];
-}
-
-// The blocking network work. Runs on the stock task so loop() never stalls.
-void fetchVisaStockBlocking() {
+// The blocking network probe. Runs on the network task so loop() never stalls.
+// A cheap, reliable "am I on the internet?" test that needs no JSON and no
+// third-party API: (1) Wi-Fi link up, (2) DNS resolves, (3) TCP connect to a
+// well-known host succeeds. Latency is measured across DNS + connect.
+void checkInternetBlocking() {
   if (WiFi.status() != WL_CONNECTED) {
-    setStockStatus("No Wi-Fi");
+    setNetResult("No Wi-Fi", false, -1);
     return;
   }
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-  http.setTimeout(8000);
+  unsigned long t0 = millis();
 
-  // Yahoo Finance chart API (v8). Returns {"chart":{"result":[{...meta...}]}},
-  // which matches the parsing below — unlike https://yahoo.com, which returns
-  // the newsletter HTML and always failed to parse.
-  const char* hosts[] = {
-    "https://query1.finance.yahoo.com/v8/finance/chart/V?range=1d&interval=1m",
-    "https://query2.finance.yahoo.com/v8/finance/chart/V?range=1d&interval=1m"
-  };
-
-  int code = -1;
-  String payload;
-  for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
-    if (http.begin(client, hosts[i])) {
-      code = http.GET();
-      if (code == HTTP_CODE_OK) {
-        payload = http.getString();
-        http.end();
-        break;
-      }
-      http.end();
-    }
-  }
-
-  if (code != HTTP_CODE_OK) {
-    char buf[24];
-    snprintf(buf, sizeof(buf), "HTTP %d", code);
-    setStockStatus(buf);
-    stockFailCount += 1;
+  IPAddress ip;
+  if (!WiFi.hostByName("example.com", ip)) {
+    setNetResult("DNS fail", false, -1);
     return;
   }
 
-  JsonDocument doc;
-  if (deserializeJson(doc, payload)) {
-    setStockStatus("Parse Err");
-    stockFailCount += 1;
+  WiFiClient tcp;
+  if (!tcp.connect(ip, 80, 5000)) {
+    setNetResult("No route", false, -1);
     return;
   }
+  tcp.stop();
 
-  JsonObject meta = doc["chart"]["result"][0]["meta"];
-  if (meta.isNull()) {
-    setStockStatus("No Data");
-    stockFailCount += 1;
-    return;
-  }
-
-  float price = meta["regularMarketPrice"] | 0.0f;
-  float prevClose = meta["chartPreviousClose"] | price;
-  if (prevClose <= 0.0f) prevClose = meta["previousClose"] | price;
-  if (price <= 0.0f) {
-    setStockStatus("No Price");
-    stockFailCount += 1;
-    return;
-  }
-
-  if (stockMutex && xSemaphoreTake(stockMutex, portMAX_DELAY) == pdTRUE) {
-    stockState.price = price;
-    stockState.changePct = (prevClose > 0.0f) ? ((price - prevClose) / prevClose) * 100.0f : 0.0f;
-    stockState.hasData = true;
-    strncpy(stockState.status, "LIVE", sizeof(stockState.status) - 1);
-    stockState.status[sizeof(stockState.status) - 1] = 0;
-    xSemaphoreGive(stockMutex);
-  }
-
-  stockFailCount = 0; // success resets the backoff
+  int rtt = (int)(millis() - t0);
+  setNetResult("Online", true, rtt, ip.toString().c_str());
 }
 
-// FreeRTOS task that performs one blocking fetch per notification and then
-// goes back to sleep, keeping the render loop responsive.
-void stockTask(void* param) {
+// FreeRTOS task: one blocking probe per notification, then back to sleep.
+void netTask(void* param) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    fetchVisaStockBlocking();
+    checkInternetBlocking();
   }
 }
 
@@ -206,7 +148,7 @@ void drawHeader() {
   tft.fillRect(0, 0, 320, 36, tft.color565(18, 22, 34));
   tft.drawFastHLine(0, 36, 320, tft.color565(0, 220, 255));
   tft.setTextColor(TFT_WHITE, tft.color565(18, 22, 34));
-  tft.drawString("ESP32 TOUCH + VISA (V)", 10, 10, 2);
+  tft.drawString("ESP32 INTERNET", 10, 10, 2);
 
   for (int i = 0; i < 80; i++) {
     tft.drawFastVLine(230 + i, 11, 14, hsvToRgb565(i * 4, 255, 255));
@@ -214,40 +156,43 @@ void drawHeader() {
 }
 
 void drawRightPanel() {
-  // Snapshot shared stock state once so the whole panel draws consistently.
-  StockState s = {};
-  if (stockMutex && xSemaphoreTake(stockMutex, portMAX_DELAY) == pdTRUE) {
-    s = stockState;
-    xSemaphoreGive(stockMutex);
+  // Snapshot shared net state once so the whole panel draws consistently.
+  NetState s = {};
+  if (netMutex && xSemaphoreTake(netMutex, portMAX_DELAY) == pdTRUE) {
+    s = netState;
+    xSemaphoreGive(netMutex);
   }
 
   int px = 212;
   uint16_t cardBg = tft.color565(18, 22, 34);
   uint16_t border = tft.color565(45, 55, 80);
 
-  // Top Card: Visa Stock Price
+  // Top Card: Internet status
   tft.fillRoundRect(px, 42, 102, 106, 6, cardBg);
   tft.drawRoundRect(px, 42, 102, 106, 6, border);
 
   tft.setTextColor(TFT_CYAN, cardBg);
-  tft.drawString("VISA (NYSE:V)", px + 8, 50, 1);
+  tft.drawString("INTERNET", px + 8, 50, 1);
 
-  if (s.hasData) {
+  if (s.online) {
+    tft.setTextColor(TFT_GREEN, cardBg);
+    tft.drawString("ONLINE", px + 8, 64, 4);
+
     tft.setTextColor(TFT_WHITE, cardBg);
-    tft.drawString("$" + String(s.price, 2), px + 8, 66, 4);
-
-    uint16_t chgColor = (s.changePct >= 0) ? TFT_GREEN : TFT_RED;
-    String sign = (s.changePct >= 0) ? "+" : "";
-    tft.setTextColor(chgColor, cardBg);
-    tft.drawString(sign + String(s.changePct, 2) + "%", px + 8, 98, 2);
+    tft.drawString(String(s.latencyMs) + " ms", px + 8, 98, 2);
 
     tft.setTextColor(TFT_SILVER, cardBg);
-    tft.drawString("Tap: Refresh", px + 8, 128, 1);
+    tft.drawString(s.ip, px + 8, 116, 1);
+
+    tft.setTextColor(TFT_SILVER, cardBg);
+    tft.drawString("Tap: Re-check", px + 8, 130, 1);
   } else {
     tft.setTextColor(TFT_YELLOW, cardBg);
     tft.drawString(s.status, px + 8, 76, 2);
     tft.setTextColor(TFT_SILVER, cardBg);
     tft.drawString(WiFi.status() == WL_CONNECTED ? "Wi-Fi OK" : "Offline", px + 8, 104, 1);
+    tft.setTextColor(TFT_SILVER, cardBg);
+    tft.drawString("Tap: Check", px + 8, 128, 1);
   }
 
   // Bottom Card: FPS & Spin Mode
@@ -268,17 +213,17 @@ void drawRightPanel() {
 void setup() {
   Serial.begin(115200);
 
-  // Shared-state mutex + background stock task (must exist before any
+  // Shared-state mutex + background network task (must exist before any
   // drawRightPanel() call reads the snapshot).
-  stockMutex = xSemaphoreCreateMutex();
+  netMutex = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(
-      stockTask,        // function
-      "stockFetch",     // name
-      16384,            // stack (TLS handshake needs headroom)
-      nullptr,          // arg
-      1,                // priority
-      &stockTaskHandle, // handle
-      tskNO_AFFINITY);  // any core
+      netTask,        // function
+      "netCheck",     // name
+      8192,           // stack
+      nullptr,        // arg
+      1,              // priority
+      &netTaskHandle, // handle
+      tskNO_AFFINITY); // any core
 
   pinMode(LED_R, OUTPUT); digitalWrite(LED_R, HIGH);
   pinMode(LED_G, OUTPUT); digitalWrite(LED_G, HIGH);
@@ -305,7 +250,6 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(WIFI_HOSTNAME);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-
   Serial.print("Init is done\n");
 }
 
@@ -328,16 +272,10 @@ void handleTouch() {
       if (tx >= 212 && millis() - lastTapTime > 350) {
         lastTapTime = millis();
         if (ty >= 42 && ty <= 148) {
-          // Clear data so the panel shows "Updating..." until the task
-          // posts a fresh result, then trigger a non-blocking refresh.
-          if (stockMutex && xSemaphoreTake(stockMutex, portMAX_DELAY) == pdTRUE) {
-            stockState.hasData = false;
-            strncpy(stockState.status, "Updating...", sizeof(stockState.status) - 1);
-            stockState.status[sizeof(stockState.status) - 1] = 0;
-            xSemaphoreGive(stockMutex);
-          }
+          // Show "Checking..." then run a non-blocking internet probe.
+          setNetResult("Checking...", false, -1);
           drawRightPanel();
-          requestStockFetch();
+          requestNetCheck();
         } else if (ty >= 154) {
           autoSpin = !autoSpin;
           if (autoSpin) { velX = 0.03; velY = 0.02; }
@@ -419,28 +357,12 @@ void loop() {
   }
   hue = (hue + 3) % 360;
 
-  // Fetch the stock price only (a) on boot and (b) on an explicit tap of the
-  // stock panel (handled in handleTouch()). No periodic/minute-based refresh
-  // and no market-hours gating. While no data is present (e.g. Wi-Fi still
-  // connecting, or a failed boot fetch), retry on the backoff schedule until
-  // the first successful fetch. The fetch runs on the stock task and never
-  // blocks this loop.
-  if (WiFi.status() == WL_CONNECTED) {
-    unsigned long now = millis();
-
-    bool hasData = false;
-    if (stockMutex && xSemaphoreTake(stockMutex, portMAX_DELAY) == pdTRUE) {
-      hasData = stockState.hasData;
-      xSemaphoreGive(stockMutex);
-    }
-
-    if (!hasData) {
-      bool bootFetchDue = (lastFetchAttempt == 0 || now - lastFetchAttempt >= stockRetryInterval());
-      if (bootFetchDue) {
-        setStockStatus("Updating...");
-        requestStockFetch();
-      }
-    }
+  // Run the internet check once on first Wi-Fi connect, and otherwise only on
+  // an explicit tap of the panel (handled in handleTouch()). The probe runs on
+  // the network task and never blocks this loop.
+  if (WiFi.status() == WL_CONNECTED && lastCheckAttempt == 0) {
+    setNetResult("Checking...", false, -1);
+    requestNetCheck();
   }
 
   // Update FPS & RGB LED every 300ms

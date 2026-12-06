@@ -1,0 +1,1 @@
+* Never add a file with actual wifi credentials to git
